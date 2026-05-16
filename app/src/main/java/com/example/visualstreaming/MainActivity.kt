@@ -1,18 +1,41 @@
 package com.example.visualstreaming
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
+import com.example.visualstreaming.utils.DialogFactory
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.VideoCapture
 import androidx.core.content.ContextCompat
 import com.example.visualstreaming.databinding.ActivityMainBinding
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.Settings
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoRecordEvent
+import androidx.core.content.PermissionChecker
+import java.text.SimpleDateFormat
+import java.util.Locale
+import com.example.visualstreaming.utils.PermissionUtil
 
 class MainActivity : AppCompatActivity() {
 
@@ -20,103 +43,351 @@ class MainActivity : AppCompatActivity() {
     // 例如：layout/activity_main.xml -> ActivityMainBinding
     // 這樣就可以在程式碼中直接存取 layout 中的元件，而不需要使用 findViewById
     private lateinit var binding: ActivityMainBinding
+    private lateinit var cameraExecutor: ExecutorService
 
-    // 註冊權限請求啟動器，處理權限請求結果
-    private val requestPermissionLauncher = registerForActivityResult(
+    // 1. 相機權限啟動器 (onCreate 使用)
+    private val cameraPermissionLauncher: ActivityResultLauncher<Array<String>> = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val allGranted = permissions.entries.all { it.value }
-        when {
-            allGranted -> {
-                Log.d(TAG, "Permissions granted")
-            }
-        
-            shouldShowRationale() -> {
-                showPermissionRationaleDialog()
-            }
-
-            else -> {
-                showPermissionDeniedAndFinish()
+        if (permissions[Manifest.permission.CAMERA] == true) {
+            startCamera()
+        } else {
+            if (!PermissionUtil.shouldShowRationale(this, PermissionUtil.CAMERA_PERMISSIONS)) {
+                showCameraPermanentDenial()
+            } else {
+                showCameraRationale()
             }
         }
     }
+
+    // 2. 儲存權限啟動器 (拍照使用)
+    private val storagePermissionLauncher: ActivityResultLauncher<Array<String>> = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        if (permissions[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true) {
+            takePhoto()
+        } else {
+            if (!PermissionUtil.shouldShowRationale(this, PermissionUtil.STORAGE_PERMISSIONS)) {
+                showStoragePermanentDenial()
+            } else {
+                showStorageRationale()
+            }
+        }
+    }
+
+    // 3. 錄影權限啟動器 (錄影使用：音訊 + 儲存)
+    private val videoPermissionLauncher: ActivityResultLauncher<Array<String>> = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val audioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
+        val storageGranted = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            permissions[Manifest.permission.WRITE_EXTERNAL_STORAGE] ?: false
+        } else true
+
+        if (audioGranted && storageGranted) {
+            captureVideo()
+        } else {
+            if (!PermissionUtil.shouldShowRationale(this, PermissionUtil.AUDIO_PERMISSIONS) ||
+                !PermissionUtil.shouldShowRationale(this, PermissionUtil.STORAGE_PERMISSIONS)) {
+                showVideoPermanentDenial()
+            } else {
+                showVideoRationale()
+            }
+        }
+    }
+
+    private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+    private var isReturningFromSetting = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // inflate() 方法會將 layout/.xml 檔案轉換成 Binding 物件
         binding = ActivityMainBinding.inflate(layoutInflater)
-        // 將 Binding 物件掛載到 Activity 中
         setContentView(binding.root)
 
-        // Example of a call to a native method
         binding.sampleText.text = stringFromJNI()
+        
+        // 點擊事件改為先檢查權限
+        binding.imageCaptureButton.setOnClickListener { checkPhotoPermissionFlow() }
+        binding.videoCaptureButton.setOnClickListener { checkVideoPermissionFlow() }
 
-        checkCameraPermissions()
+        // onCreate 只檢查相機權限
+        checkCameraPermissionFlow()
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
     }
 
     /**
-     * 檢查權限流程：
-     * 1. 如果已有權限 -> 執行後續邏輯
-     * 2. 如果系統建議顯示說明 -> 顯示教育說明對話框
-     * 3. 否則 -> 直接發起權限請求
+     * 相機權限流程 (onCreate)
      */
-    private fun checkCameraPermissions() {
+    private fun checkCameraPermissionFlow() {
         when {
-            allPermissionsGranted() -> {
-                Log.d(TAG, "Permissions already granted")
-            }
-            shouldShowRationale() -> {
-                showPermissionRationaleDialog()
-            }
-            else -> {
-                requestPermissionLauncher.launch(REQUIRED_PERMISSIONS)
-            }
+            PermissionUtil.hasPermissions(this, PermissionUtil.CAMERA_PERMISSIONS) -> startCamera()
+            PermissionUtil.shouldShowRationale(this, PermissionUtil.CAMERA_PERMISSIONS) -> showCameraRationale()
+            else -> cameraPermissionLauncher.launch(PermissionUtil.CAMERA_PERMISSIONS)
         }
     }
 
-    private fun allPermissionsGranted(): Boolean {
-        return REQUIRED_PERMISSIONS.all {
-            ContextCompat.checkSelfPermission(baseContext, it) ==
-                    PackageManager.PERMISSION_GRANTED
+    /**
+     * 拍照權限流程 (點擊拍照)
+     */
+    private fun checkPhotoPermissionFlow() {
+        val perms = PermissionUtil.STORAGE_PERMISSIONS
+        when {
+            PermissionUtil.hasPermissions(this, perms) -> takePhoto()
+            PermissionUtil.shouldShowRationale(this, perms) -> showStorageRationale()
+            else -> storagePermissionLauncher.launch(perms)
         }
     }
 
-    private fun shouldShowRationale(): Boolean {
-        return REQUIRED_PERMISSIONS.any {
-            shouldShowRequestPermissionRationale(it)
+    /**
+     * 錄影權限流程 (點擊錄影)
+     */
+    private fun checkVideoPermissionFlow() {
+        val perms = PermissionUtil.AUDIO_PERMISSIONS + PermissionUtil.STORAGE_PERMISSIONS
+        when {
+            PermissionUtil.hasPermissions(this, perms) -> captureVideo()
+            PermissionUtil.shouldShowRationale(this, perms) -> showVideoRationale()
+            else -> videoPermissionLauncher.launch(perms)
         }
     }
 
-    private fun showPermissionRationaleDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("需要相機權限")
-            .setMessage("此應用程式的核心功能需要相機來進行畫面串流與顯示，請授予權限以繼續使用。")
-            .setPositiveButton("確定") { _, _ ->
-                requestPermissionLauncher.launch(REQUIRED_PERMISSIONS)
+    // --- 權限對話框顯示方法 ---
+
+    private fun showCameraRationale() {
+        DialogFactory.showCameraRationaleDialog(
+            this,
+            onConfirm = { cameraPermissionLauncher.launch(PermissionUtil.CAMERA_PERMISSIONS) },
+            onCancel = { msg ->
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                finishAndRemoveTask()
             }
-            .setNegativeButton("取消") { _, _ ->
-                showPermissionDeniedAndFinish()
-            }
-            .setCancelable(false)
-            .show()
+        )
     }
 
-    private fun showPermissionDeniedAndFinish() {
-        Toast.makeText(this, "未取得相機權限，即將關閉本應用程式，請至設定中手動開啟相機權限", Toast.LENGTH_LONG).show()
-        navigateToAppSettings()
-        finish()
+    private fun showCameraPermanentDenial() {
+        DialogFactory.showPermanentDenialDialog(
+            this, "相機", true,
+            onGoToSettings = {
+                isReturningFromSetting = true
+                navigateToAppSettings()
+            },
+            onCancel = { msg ->
+                msg?.let {
+                    Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
+                    finishAndRemoveTask()
+                }
+            }
+        )
     }
+
+    private fun showStorageRationale() {
+        DialogFactory.showStorageRationaleDialog(
+            this,
+            onConfirm = { storagePermissionLauncher.launch(PermissionUtil.STORAGE_PERMISSIONS) }
+        )
+    }
+
+    private fun showStoragePermanentDenial() {
+        DialogFactory.showPermanentDenialDialog(
+            this, "儲存", false,
+            onGoToSettings = {
+                isReturningFromSetting = true
+                navigateToAppSettings()
+            }
+        )
+    }
+
+    private fun showVideoRationale() {
+        DialogFactory.showVideoRationaleDialog(
+            this,
+            onConfirm = {
+                val perms = PermissionUtil.AUDIO_PERMISSIONS + PermissionUtil.STORAGE_PERMISSIONS
+                videoPermissionLauncher.launch(perms)
+            }
+        )
+    }
+
+    private fun showVideoPermanentDenial() {
+        DialogFactory.showPermanentDenialDialog(
+            this, "錄音與儲存", false,
+            onGoToSettings = {
+                isReturningFromSetting = true
+                navigateToAppSettings()
+            }
+        )
+    }
+
+    // --- 輔助方法 ---
 
     private fun navigateToAppSettings() {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            val uri = Uri.fromParts("package", "com.example.visualstreaming", null)
-            data = uri
-
+            data = Uri.fromParts("package", packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
     }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+
+        cameraProviderFuture.addListener(
+            {
+                // Used to bind the lifecycle of cameras to the lifecycle owner
+                val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
+
+                // Preview
+                val preview =
+                    Preview.Builder().build().also {
+                        it.surfaceProvider = binding.viewFinder.surfaceProvider
+                    }
+
+                imageCapture = ImageCapture.Builder().build()
+
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(Quality.HIGHEST, FallbackStrategy.higherQualityOrLowerThan(Quality.SD)))
+                    .build()
+                videoCapture = VideoCapture.withOutput(recorder)
+
+
+                // Select back camera as a default
+                val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+
+                try {
+                    // Unbind use cases before rebinding
+                    cameraProvider.unbindAll()
+
+                    // Bind use cases to camera
+                    cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture, videoCapture)
+                } catch (exc: Exception) {
+                    Log.e(TAG, "Use case binding failed", exc)
+                }
+            },
+            ContextCompat.getMainExecutor(this)
+        )
+    }
+
+    private fun takePhoto() {
+        val imageCapture = imageCapture ?: return
+
+        val name = SimpleDateFormat(FILENAME_FORMAT, Locale.TAIWAN)
+            .format(System.currentTimeMillis())
+        val contentValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraX-Images")
+            }
+        }
+
+        val outputOptions =
+            ImageCapture.OutputFileOptions
+                .Builder(contentResolver,
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        contentValues)
+                .build()
+
+        imageCapture.takePicture(
+            outputOptions,
+            ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onError(exc: ImageCaptureException) {
+                    Log.e(TAG, "Photo capture failed: ${exc.message}", exc)
+                }
+
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    val msg = "Photo capture succeeded: ${output.savedUri}"
+                    Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT).show()
+                    Log.d(TAG, msg)
+                }
+            }
+        )
+    }
+
+    private fun captureVideo() {
+        val videoCapture = this.videoCapture ?: return
+
+        binding.videoCaptureButton.isEnabled = false
+
+        val curRecording = recording
+        if (curRecording != null) {
+            // Stop the current recording session.
+            curRecording.stop()
+            recording = null
+            return
+        }
+
+        // create and start a new recording session
+        val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US)
+                    .format(System.currentTimeMillis())
+        val contentValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CameraX-Video")
+            }
+        }
+
+        val mediaStoreOutputOptions = MediaStoreOutputOptions
+            .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(contentValues)
+            .build()
+        recording = videoCapture.output
+            .prepareRecording(this, mediaStoreOutputOptions)
+            .apply {
+                if (PermissionChecker.checkSelfPermission(this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO) ==
+                    PermissionChecker.PERMISSION_GRANTED)
+                {
+                    withAudioEnabled()
+                }
+            }
+            .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
+                when(recordEvent) {
+                    is VideoRecordEvent.Start -> {
+                        binding.videoCaptureButton.apply {
+                            text = getString(R.string.stop_capture)
+                            isEnabled = true
+                        }
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        if (!recordEvent.hasError()) {
+                            val msg = "Video capture succeeded: " +
+                                "${recordEvent.outputResults.outputUri}"
+                            Toast.makeText(baseContext, msg, Toast.LENGTH_SHORT)
+                                    .show()
+                            Log.d(TAG, msg)
+                        } else {
+                            recording?.close()
+                            recording = null
+                            Log.e(TAG, "Video capture ends with error: " +
+                                "${recordEvent.error}")
+                        }
+                        binding.videoCaptureButton.apply {
+                            text = getString(R.string.start_capture)
+                            isEnabled = true
+                        }
+                    }
+                }
+            }
+    }
+
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isReturningFromSetting) {
+            isReturningFromSetting = false
+            checkCameraPermissionFlow()
+        }
+    }
+
 
     /**
      * A native method that is implemented by the 'visualstreaming' native library, which is
@@ -127,8 +398,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         // 用來定位錯誤來源
         private const val TAG = "VisualStreaming"
-        // 定義需要的權限列表，目前僅有相機權限
-        private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
+        private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
 
         // Used to load the 'visualstreaming' library on application startup.
         init {

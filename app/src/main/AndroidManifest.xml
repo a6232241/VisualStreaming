@@ -6,7 +6,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
 
     <!--聲明此應用程式需要使用相機硬體，android:required="true"代表如果沒有相機硬體，在 Google Play 商店上將不會顯示此應用程式 -->
-    <uses-feature android:name="android.hardware.camera" android:required="true" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="true" />
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <application
         android:allowBackup="true"

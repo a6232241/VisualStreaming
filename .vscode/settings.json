@@ -1,3 +1,7 @@
 {
-  "java.configuration.updateBuildConfiguration": "automatic"
+    "java.configuration.updateBuildConfiguration": "automatic",
+    // 指定 Android SDK 根目錄
+    "kotlin.java.home": "/Library/Java/JavaVirtualMachines/zulu-17.jdk/Contents/Home",
+    "android.sdk.path": "/Users/caikuancheng/Library/Android/sdk",
+    "kotlin.languageServer.enabled": true
 }
