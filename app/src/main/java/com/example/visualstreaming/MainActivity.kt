@@ -100,24 +100,7 @@ class MainActivity : AppCompatActivity() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
     private var isReturningFromSetting = false
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        binding.sampleText.text = stringFromJNI()
-        
-        // 點擊事件改為先檢查權限
-        binding.imageCaptureButton.setOnClickListener { checkPhotoPermissionFlow() }
-        binding.videoCaptureButton.setOnClickListener { checkVideoPermissionFlow() }
-
-        // onCreate 只檢查相機權限
-        checkCameraPermissionFlow()
-
-        cameraExecutor = Executors.newSingleThreadExecutor()
-    }
+    private var cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
     /**
      * 相機權限流程 (onCreate)
@@ -252,9 +235,6 @@ class MainActivity : AppCompatActivity() {
                 videoCapture = VideoCapture.withOutput(recorder)
 
 
-                // Select back camera as a default
-                val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-
                 try {
                     // Unbind use cases before rebinding
                     cameraProvider.unbindAll()
@@ -374,6 +354,31 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        binding.sampleText.text = stringFromJNI()
+        
+        // 點擊事件改為先檢查權限
+        binding.imageCaptureButton.setOnClickListener { checkPhotoPermissionFlow() }
+        binding.videoCaptureButton.setOnClickListener { checkVideoPermissionFlow() }
+        binding.switchCameraButton.setOnClickListener {
+            cameraSelector = if (cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
+            startCamera()
+        }
+
+        // onCreate 只檢查相機權限
+        checkCameraPermissionFlow()
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+    }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -387,7 +392,6 @@ class MainActivity : AppCompatActivity() {
             checkCameraPermissionFlow()
         }
     }
-
 
     /**
      * A native method that is implemented by the 'visualstreaming' native library, which is
